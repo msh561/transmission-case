@@ -3,6 +3,8 @@
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from scipy.stats import norm
+from statsmodels.stats.sandwich_covariance import S_nw_panel, weights_bartlett
 
 
 def market_panel(data, key):
@@ -35,8 +37,9 @@ def exclude_window(panel, start, end):
 def weekly(panel, target):
     """Недельные закрытия. Пустая неделя или разрыв внутри недели разделяют ряд."""
     weeks = panel[[target, "key_rate", "block"]].resample("W-FRI").last()
-    weeks["dk"] = weeks["key_rate"].diff()
     weeks["block"] = weeks["block"].ne(weeks["block"].shift()).cumsum()
+    # Даже соседние пятницы могут относиться к разным отрезкам.
+    weeks["dk"] = weeks.groupby("block")["key_rate"].diff()
     return weeks.dropna(subset=[target])
 
 
@@ -55,8 +58,10 @@ def fit_hac(y, x, block, horizon=0):
     )
 
 
-def projection(panel, target, h, lags=5, change="dk", controls=()):
-    """Изменение от уровня t−1 до t+h. Все дополнительные контроли датированы t−1."""
+def projection(panel, target, h, lags=5, change="dk", controls=(), *, incremental=False):
+    """Отклик до t+h от уровня t−1 или, при incremental=True, от уровня t."""
+    if incremental and h < 1:
+        raise ValueError("Для изменения после дня события нужен горизонт не менее одной сессии.")
     y, dk = panel[target], panel[change]
     x = pd.DataFrame({"const": 1.0, "change": dk})
     dy = y.diff()
@@ -70,21 +75,60 @@ def projection(panel, target, h, lags=5, change="dk", controls=()):
     # Нельзя использовать даже те строки, где через разрыв проходит только один лаг.
     block = panel["block"]
     inside = block.shift(lags + 1).eq(block.shift(-h))
-    response = (y.shift(-h) - y.shift(1)).where(inside)
+    # Меняем только левую точку отклика. Лаги и правый край окна остаются
+    # общими, поэтому можно проверить дополнительный перенос одной регрессией.
+    baseline = y if incremental else y.shift(1)
+    response = (y.shift(-h) - baseline).where(inside)
     return fit_hac(response, x, block, h)
 
 
-def projections(panel, target, horizons, **kwargs):
-    """Точечные интервалы и число ненулевых изменений, попавших в каждую оценку."""
+def projections(panel, target, horizons, change="dk", **kwargs):
+    """Интервалы, число событий и окон с последующим изменением ставки."""
+    event = panel[change].notna() & panel[change].ne(0)
+    count = event.cumsum()
     out = []
     for h in horizons:
-        model = projection(panel, target, h, **kwargs)
+        model = projection(panel, target, h, change=change, **kwargs)
         lo, hi = model.conf_int().loc["change"]
+        # Учитываем только даты из регрессии. В интервал (t, t+h] не входит
+        # само событие, а окно с несколькими новыми решениями считаем один раз.
+        used = event.loc[model.resid.index]
+        later = count.shift(-h).gt(count).loc[used.index]
         out.append(dict(h=h, beta=model.params["change"], se=model.bse["change"],
                         low=lo, high=hi, n=int(model.nobs),
-                        moves=np.count_nonzero(model.model.exog[:, 1]),
+                        moves=int(used.sum()), followups=int((used & later).sum()),
                         bandwidth=model.cov_kwds["maxlags"]))
     return pd.DataFrame(out).set_index("h")
+
+
+def compare_responses(first, second):
+    """Разность коэффициентов двух проекций на общих датах с совместной HAC-ошибкой."""
+    # После удаления начальных лагов номера групп могут быть разными.
+    # Для ковариации важны только позиции разрывов внутри общей выборки.
+    breaks = np.flatnonzero(np.diff(first.cov_kwds["groups"])) + 1
+    bandwidth = first.cov_kwds["maxlags"]
+    if (not first.resid.index.equals(second.resid.index)
+            or not np.array_equal(breaks, np.flatnonzero(np.diff(second.cov_kwds["groups"])) + 1)
+            or bandwidth != second.cov_kwds["maxlags"]):
+        raise ValueError("Для сравнения нужны одинаковые даты, отрезки и число лагов HAC.")
+
+    def influence(fit):
+        # Строка (X'X)^(-1)X' даёт вес каждой даты в оценке коэффициента.
+        # У двух моделей могут различаться регрессоры, в том числе лаги.
+        j = fit.model.exog_names.index("change")
+        return fit.model.pinv_wexog[j] * fit.resid.to_numpy()
+
+    # Сначала берём разность по каждой дате. Тогда в дисперсию входят
+    # и ковариация в один день, и взаимные ковариации с лагами внутри отрезка.
+    diff = influence(first) - influence(second)
+    edges = np.r_[0, breaks, len(diff)]
+    blocks = list(zip(edges[:-1], edges[1:]))
+    var = S_nw_panel(diff[:, None], weights_bartlett(bandwidth), blocks)[0, 0]
+    se = np.sqrt(var)
+    beta = first.params["change"] - second.params["change"]
+    margin = norm.ppf(.975) * se
+    return dict(beta=beta, se=se, low=beta - margin, high=beta + margin,
+                p=2 * norm.sf(abs(beta) / se) if se > 0 else np.nan)
 
 
 def mean_breaks(series, max_breaks=3, min_frac=0.08):
